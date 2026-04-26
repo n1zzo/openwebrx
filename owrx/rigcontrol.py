@@ -5,6 +5,7 @@ from subprocess import Popen, PIPE, STDOUT, TimeoutExpired
 
 import threading
 import select
+import time
 import os
 
 import logging
@@ -309,6 +310,10 @@ class RigControl():
         "cw"   : "CWR",
     }
 
+    # Minimum interval between frequency commands (seconds).
+    # Prevents flooding rigctl when user scrolls the waterfall rapidly.
+    FREQ_THROTTLE_SEC = 0.05  # 50ms → max 20 commands/sec
+
     def __init__(self, props: PropertyStack):
         pm = Config.get()
         self.enabled = pm["rig_enabled"]
@@ -317,16 +322,22 @@ class RigControl():
         self.mod     = None
         self.fCenter = None
         self.fOffset = None
+        self._lastFreqTime  = 0
+        self._pendingFreq   = None
+        self._freqTimer     = None
+        self._freqLock      = threading.Lock()
+        super().__init__()
+        # Start RigControl if enabled (before wiring properties, so that
+        # rigStart's clearing of fCenter/fOffset doesn't overwrite values
+        # set by wireProperty firing with current property values)
+        if self.enabled:
+            self.enabled = self.rigStart()
         self.subscriptions = [
             props.wireProperty("offset_freq", self.setFrequencyOffset),
             props.wireProperty("center_freq", self.setCenterFrequency),
             props.wireProperty("rig_enabled", self.setRigEnabled),
             props.wireProperty("mod", self.setDemodulator),
         ]
-        super().__init__()
-        # Start RigControl if enabled
-        if self.enabled:
-            self.enabled = self.rigStart()
 
     def stop(self):
         for sub in self.subscriptions:
@@ -360,9 +371,37 @@ class RigControl():
     def rigTX(self, active: bool) -> bool:
         return self.rigCommand("T {0}".format(1 if active else 0))
 
-    # Set rig's frequency
+    # Set rig's frequency (throttled to avoid flooding serial link)
     def rigFrequency(self, freq: int) -> bool:
-        return self.rigCommand("F {0}".format(freq))
+        with self._freqLock:
+            now = time.monotonic()
+            elapsed = now - self._lastFreqTime
+            if elapsed >= self.FREQ_THROTTLE_SEC:
+                # Enough time has passed — send immediately
+                self._lastFreqTime = now
+                self._pendingFreq = None
+                if self._freqTimer is not None:
+                    self._freqTimer.cancel()
+                    self._freqTimer = None
+                return self.rigCommand("F {0}".format(freq))
+            else:
+                # Too soon — store and schedule a deferred send
+                self._pendingFreq = freq
+                if self._freqTimer is None:
+                    delay = self.FREQ_THROTTLE_SEC - elapsed
+                    self._freqTimer = threading.Timer(delay, self._sendPendingFreq)
+                    self._freqTimer.daemon = True
+                    self._freqTimer.start()
+                return True
+
+    def _sendPendingFreq(self):
+        with self._freqLock:
+            self._freqTimer = None
+            freq = self._pendingFreq
+            self._pendingFreq = None
+            if freq is not None:
+                self._lastFreqTime = time.monotonic()
+                self.rigCommand("F {0}".format(freq))
 
     # Set rig's modulation
     def rigModulation(self, mod: str) -> bool:
@@ -408,6 +447,12 @@ class RigControl():
 
     # Stop Rigctl and associated thread
     def rigStop(self):
+        # Cancel any pending frequency timer
+        with self._freqLock:
+            if self._freqTimer is not None:
+                self._freqTimer.cancel()
+                self._freqTimer = None
+            self._pendingFreq = None
         # Do not stop twice
         if self.rigctl is None:
             return
