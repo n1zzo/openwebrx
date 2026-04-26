@@ -138,6 +138,7 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         "waterfall_auto_levels",
         "waterfall_auto_min_range",
         "fft_size",
+        "fft_fps",
         "audio_compression",
         "fft_compression",
         "max_clients",
@@ -160,6 +161,7 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         self.dspLock = threading.Lock()
         self._audio_mode = "monitor"  # 'monitor' | 'realtime'
         self._webrtc_session = None
+        self._iq_extractor = None
         self.sdr = None
         self.configSubs = []
         self.bookmarkSub = None
@@ -371,6 +373,12 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
                 elif message["type"] == "ptt":
                     if "on" in message:
                         self._handle_ptt(message["on"])
+                elif message["type"] == "iq_stream_start":
+                    self._start_iq_stream(message)
+                elif message["type"] == "iq_stream_stop":
+                    self._stop_iq_stream()
+                elif message["type"] == "iq_stream_retune":
+                    self._retune_iq_stream(message)
                 elif message["type"] == "sendmessage":
                     if "text" in message:
                         ClientRegistry.getSharedInstance().broadcastChatMessage(
@@ -390,6 +398,9 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         if self._audio_mode != "monitor":
             self.set_audio_mode("monitor")
             self.send({"type": "audio_mode_reset", "mode": "monitor"})
+
+        # Stop IQ stream on profile change
+        self._stop_iq_stream()
 
         # Set new SDR source
         self.setSdr(sdr)
@@ -438,6 +449,9 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
             self.set_audio_mode("monitor")
             self.send({"type": "audio_mode_reset", "mode": "monitor"})
 
+        # Stop IQ stream on SDR change
+        self._stop_iq_stream()
+
         self.stopDsp()
         self.stack.removeLayerByPriority(0)
 
@@ -480,6 +494,13 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
                     rig.stopSmeterPolling()
         except Exception:
             pass
+        # Stop IQ stream on disconnect
+        if self._iq_extractor is not None:
+            try:
+                self._iq_extractor.stop()
+            except Exception:
+                pass
+            self._iq_extractor = None
         # Cleanup WebRTC session on disconnect
         if self._webrtc_session is not None:
             try:
@@ -521,6 +542,73 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
             if self.dsp is None and self.sdr is not None:
                 self.dsp = DspManager(self, self.sdr)
         return self.dsp
+
+    # -----------------------------------------------------------------
+    # I/Q subband streaming
+    # -----------------------------------------------------------------
+
+    def _start_iq_stream(self, params):
+        """Start streaming I/Q subband to this client."""
+        self._stop_iq_stream()  # clean up any existing stream
+
+        if self.sdr is None:
+            logger.warning("[connection] iq_stream_start: no SDR available")
+            return
+
+        try:
+            from owrx.iq_stream import IqSubbandExtractor
+
+            center_offset = params.get("center_offset", 0)
+            visible_bw = params.get("visible_bw", 100000)
+            fft_size = params.get("fft_size", 4096)
+
+            self._iq_extractor = IqSubbandExtractor(
+                sdr_source=self.sdr,
+                center_offset_hz=center_offset,
+                visible_bw_hz=visible_bw,
+                fft_size=fft_size,
+                callback=self.write_iq_data,
+            )
+            self._iq_extractor.start()
+
+            # Send config back so browser knows the actual parameters
+            config = self._iq_extractor.get_config()
+            self.send({"type": "iq_stream_config", "value": config})
+            logger.info("[connection] IQ stream started: offset=%d, bw=%d",
+                        center_offset, visible_bw)
+        except Exception:
+            logger.exception("[connection] iq_stream_start error")
+
+    def _stop_iq_stream(self):
+        """Stop the I/Q subband stream for this client."""
+        if self._iq_extractor is not None:
+            try:
+                self._iq_extractor.stop()
+            except Exception:
+                logger.exception("[connection] iq_stream_stop error")
+            self._iq_extractor = None
+
+    def _retune_iq_stream(self, params):
+        """Retune the I/Q subband stream (pan/zoom change)."""
+        if self._iq_extractor is None:
+            return
+        try:
+            center_offset = params.get("center_offset",
+                                       self._iq_extractor._center_offset)
+            visible_bw = params.get("visible_bw",
+                                    self._iq_extractor._visible_bw)
+            self._iq_extractor.retune(center_offset, visible_bw)
+
+            config = self._iq_extractor.get_config()
+            self.send({"type": "iq_stream_config", "value": config})
+        except Exception:
+            logger.exception("[connection] iq_stream retune error")
+
+    def write_iq_data(self, data):
+        """Send I/Q subband data over WebSocket (wire type 0x05)."""
+        self.mp_send(bytes([0x05]) + data)
+
+    # -----------------------------------------------------------------
 
     def _handle_ptt(self, on: bool):
         """Handle PTT via rigctl (accessed through DspManager.rigControl)."""
