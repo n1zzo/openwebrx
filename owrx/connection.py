@@ -444,7 +444,7 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         if next == self.sdr and next is not None:
             return
 
-        # Force back to monitor mode on SDR change
+        # Force back to monitor mode on SDR/profile change
         if self._audio_mode != "monitor":
             self.set_audio_mode("monitor")
             self.send({"type": "audio_mode_reset", "mode": "monitor"})
@@ -508,7 +508,7 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
             except Exception:
                 pass
             self._webrtc_session = None
-        # Cleanup host audio subscription on disconnect
+        # Cleanup host audio subscription on disconnect (defensive)
         try:
             from owrx.hostcapture import HostAudioCapture
             with HostAudioCapture._instance_lock:
@@ -578,23 +578,25 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
                         center_offset, visible_bw)
         except Exception:
             logger.exception("[connection] iq_stream_start error")
+            self._iq_extractor = None
 
     def _stop_iq_stream(self):
-        """Stop the I/Q subband stream for this client."""
+        """Stop the I/Q subband stream."""
         if self._iq_extractor is not None:
             try:
                 self._iq_extractor.stop()
             except Exception:
-                logger.exception("[connection] iq_stream_stop error")
+                logger.exception("[connection] iq_stream stop error")
             self._iq_extractor = None
+            self.send({"type": "iq_stream_stopped"})
+            logger.info("[connection] IQ stream stopped")
 
     def _retune_iq_stream(self, params):
         """Retune the I/Q subband stream (pan/zoom change)."""
         if self._iq_extractor is None:
             return
         try:
-            center_offset = params.get("center_offset",
-                                       self._iq_extractor._center_offset)
+            center_offset = params.get("center_offset", 0)
             visible_bw = params.get("visible_bw",
                                     self._iq_extractor._visible_bw)
             self._iq_extractor.retune(center_offset, visible_bw)
