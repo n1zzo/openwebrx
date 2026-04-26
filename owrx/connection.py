@@ -159,6 +159,7 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         self.dsp = None
         self.dspLock = threading.Lock()
         self._audio_mode = "monitor"  # 'monitor' | 'realtime'
+        self._webrtc_session = None
         self.sdr = None
         self.configSubs = []
         self.bookmarkSub = None
@@ -359,7 +360,14 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
                             self.getDsp().setProperties(self.connectionProperties)
                 elif message["type"] == "audio_mode":
                     if "mode" in message:
-                        self.set_audio_mode(message["mode"])
+                        use_webrtc = message.get("webrtc", True)
+                        self.set_audio_mode(message["mode"], webrtc=use_webrtc)
+                elif message["type"] == "webrtc_offer":
+                    if "sdp" in message:
+                        self._handle_webrtc_offer(message["sdp"])
+                elif message["type"] == "webrtc_ice":
+                    if "candidate" in message:
+                        self._handle_webrtc_ice(message["candidate"])
                 elif message["type"] == "sendmessage":
                     if "text" in message:
                         ClientRegistry.getSharedInstance().broadcastChatMessage(
@@ -460,6 +468,13 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         self.write_sdr_error("No SDR Devices available")
 
     def close(self, error: bool = False):
+        # Cleanup WebRTC session on disconnect
+        if self._webrtc_session is not None:
+            try:
+                self._webrtc_session.close_sync()
+            except Exception:
+                pass
+            self._webrtc_session = None
         # Cleanup host audio subscription on disconnect
         try:
             from owrx.hostcapture import HostAudioCapture
@@ -495,24 +510,55 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
                 self.dsp = DspManager(self, self.sdr)
         return self.dsp
 
-    def set_audio_mode(self, mode: str):
+    def _handle_webrtc_offer(self, sdp):
+        """Process a WebRTC offer from the browser, return answer via WS."""
+        if self._webrtc_session is None:
+            logger.warning("[connection] webrtc_offer received but no session")
+            return
+        try:
+            answer_sdp = self._webrtc_session.handle_offer_sync(sdp)
+            self.send({"type": "webrtc_answer", "sdp": answer_sdp})
+            logger.info("[connection] WebRTC answer sent")
+        except Exception:
+            logger.exception("[connection] WebRTC offer handling failed")
+
+    def _handle_webrtc_ice(self, candidate):
+        """Forward a trickle ICE candidate to the WebRTC session."""
+        if self._webrtc_session is None:
+            return
+        try:
+            self._webrtc_session.add_ice_candidate_sync(candidate)
+        except Exception:
+            logger.exception("[connection] WebRTC ICE candidate error")
+
+    def set_audio_mode(self, mode: str, webrtc: bool = True):
         """Switch audio source: 'monitor' (RF DSP) or 'realtime' (host sound card).
 
-        REALTIME audio uses WS+ADPCM via HostAudioCapture.
+        When mode is 'realtime' and webrtc=True (default), uses WebRTC for
+        low-latency audio.  When webrtc=False, falls back to WS+ADPCM via
+        HostAudioCapture (for browsers without RTCPeerConnection support).
 
         Strategy: leave the DSP chain running at all times.  During REALTIME
         the browser's AudioEngine is muted (via gain=0 in ops_strip.js), so
         DSP audio packets are harmlessly discarded on the client side.  This
         avoids the fragile unwire/rewire dance that breaks the pump threads.
         """
-        if self._audio_mode == mode:
+        # Allow re-entry with same mode but different transport (WebRTC → ADPCM fallback)
+        if self._audio_mode == mode and mode != "realtime":
             return
         self._audio_mode = mode
-        logger.info("[connection] audio_mode → %s", mode)
+        logger.info("[connection] audio_mode → %s (webrtc=%s)", mode, webrtc)
 
         if mode == "realtime":
             # DSP chain keeps running — browser mutes AudioEngine.
-            # Clean up any existing host audio subscription first
+            # Clean up any existing realtime session first (handles rapid toggle
+            # and WebRTC → ADPCM fallback mid-session)
+            if self._webrtc_session is not None:
+                try:
+                    self._webrtc_session.close_sync()
+                except Exception:
+                    logger.exception("[connection] stale WebRTC close error")
+                self._webrtc_session = None
             try:
                 from owrx.hostcapture import HostAudioCapture
                 with HostAudioCapture._instance_lock:
@@ -527,14 +573,28 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
             device = pm["host_audio_device"] if "host_audio_device" in pm else "plughw:1,0"
             rate   = int(pm["host_audio_rate"]) if "host_audio_rate" in pm else 48000
 
-            # WS+ADPCM: subscribe to HostAudioCapture
-            from owrx.hostcapture import HostAudioCapture
-            capture = HostAudioCapture.get_shared(device=device, rate=rate)
-            capture.subscribe(id(self), self.write_hd_audio)
-            logger.info("[connection] subscribed to HostAudioCapture")
+            if webrtc:
+                # WebRTC path: create session, browser sends offer after receiving ready
+                from owrx.webrtc_audio import WebRtcSession
+                self._webrtc_session = WebRtcSession(self.send, device=device, rate=rate)
+                self.send({"type": "webrtc_ready"})
+            else:
+                # WS+ADPCM fallback: subscribe to HostAudioCapture
+                from owrx.hostcapture import HostAudioCapture
+                capture = HostAudioCapture.get_shared(device=device, rate=rate)
+                capture.subscribe(id(self), self.write_hd_audio)
+                logger.info("[connection] ADPCM fallback: subscribed to HostAudioCapture")
 
         elif mode == "monitor":
-            # Unsubscribe from host audio
+            # Close WebRTC session
+            if self._webrtc_session is not None:
+                try:
+                    self._webrtc_session.close_sync()
+                except Exception:
+                    logger.exception("[connection] WebRTC close error")
+                self._webrtc_session = None
+
+            # Unsubscribe from host audio (covers both WebRTC and ADPCM paths)
             try:
                 from owrx.hostcapture import HostAudioCapture
                 with HostAudioCapture._instance_lock:
