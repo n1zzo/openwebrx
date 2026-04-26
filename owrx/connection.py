@@ -158,6 +158,7 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
 
         self.dsp = None
         self.dspLock = threading.Lock()
+        self._audio_mode = "monitor"  # 'monitor' | 'realtime'
         self.sdr = None
         self.configSubs = []
         self.bookmarkSub = None
@@ -356,6 +357,9 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
                         self.connectionProperties = message["params"]
                         if self.dsp:
                             self.getDsp().setProperties(self.connectionProperties)
+                elif message["type"] == "audio_mode":
+                    if "mode" in message:
+                        self.set_audio_mode(message["mode"])
                 elif message["type"] == "sendmessage":
                     if "text" in message:
                         ClientRegistry.getSharedInstance().broadcastChatMessage(
@@ -371,6 +375,11 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
             logger.warning("message is not json: {0}".format(message))
 
     def setProfile(self, sdr: str, profile: str, key: str = None):
+        # Force back to monitor mode on profile change
+        if self._audio_mode != "monitor":
+            self.set_audio_mode("monitor")
+            self.send({"type": "audio_mode_reset", "mode": "monitor"})
+
         # Set new SDR source
         self.setSdr(sdr)
 
@@ -413,6 +422,11 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         if next == self.sdr and next is not None:
             return
 
+        # Force back to monitor mode on SDR change
+        if self._audio_mode != "monitor":
+            self.set_audio_mode("monitor")
+            self.send({"type": "audio_mode_reset", "mode": "monitor"})
+
         self.stopDsp()
         self.stack.removeLayerByPriority(0)
 
@@ -446,6 +460,15 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         self.write_sdr_error("No SDR Devices available")
 
     def close(self, error: bool = False):
+        # Cleanup host audio subscription on disconnect
+        try:
+            from owrx.hostcapture import HostAudioCapture
+            with HostAudioCapture._instance_lock:
+                instance = HostAudioCapture._instance
+            if instance is not None:
+                instance.unsubscribe(id(self))
+        except Exception:
+            pass
         if self.sdr is not None:
             self.sdr.removeClient(self)
         self.stopDsp()
@@ -471,6 +494,59 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
             if self.dsp is None and self.sdr is not None:
                 self.dsp = DspManager(self, self.sdr)
         return self.dsp
+
+    def set_audio_mode(self, mode: str):
+        """Switch audio source: 'monitor' (RF DSP) or 'realtime' (host sound card).
+
+        REALTIME audio uses WS+ADPCM via HostAudioCapture.
+
+        Strategy: leave the DSP chain running at all times.  During REALTIME
+        the browser's AudioEngine is muted (via gain=0 in ops_strip.js), so
+        DSP audio packets are harmlessly discarded on the client side.  This
+        avoids the fragile unwire/rewire dance that breaks the pump threads.
+        """
+        if self._audio_mode == mode:
+            return
+        self._audio_mode = mode
+        logger.info("[connection] audio_mode → %s", mode)
+
+        if mode == "realtime":
+            # DSP chain keeps running — browser mutes AudioEngine.
+            # Clean up any existing host audio subscription first
+            try:
+                from owrx.hostcapture import HostAudioCapture
+                with HostAudioCapture._instance_lock:
+                    instance = HostAudioCapture._instance
+                if instance is not None:
+                    instance.unsubscribe(id(self))
+            except Exception:
+                pass
+
+            from owrx.config import Config
+            pm     = Config.get()
+            device = pm["host_audio_device"] if "host_audio_device" in pm else "plughw:1,0"
+            rate   = int(pm["host_audio_rate"]) if "host_audio_rate" in pm else 48000
+
+            # WS+ADPCM: subscribe to HostAudioCapture
+            from owrx.hostcapture import HostAudioCapture
+            capture = HostAudioCapture.get_shared(device=device, rate=rate)
+            capture.subscribe(id(self), self.write_hd_audio)
+            logger.info("[connection] subscribed to HostAudioCapture")
+
+        elif mode == "monitor":
+            # Unsubscribe from host audio
+            try:
+                from owrx.hostcapture import HostAudioCapture
+                with HostAudioCapture._instance_lock:
+                    instance = HostAudioCapture._instance
+                if instance is not None:
+                    instance.unsubscribe(id(self))
+            except Exception:
+                pass
+
+            # DSP chain was never stopped — browser unmutes AudioEngine.
+            # Audio resumes immediately.
+            logger.info("[connection] monitor mode restored (DSP never stopped)")
 
     def write_spectrum_data(self, data):
         self.mp_send(bytes([0x01]) + data)
