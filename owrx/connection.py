@@ -368,6 +368,9 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
                 elif message["type"] == "webrtc_ice":
                     if "candidate" in message:
                         self._handle_webrtc_ice(message["candidate"])
+                elif message["type"] == "ptt":
+                    if "on" in message:
+                        self._handle_ptt(message["on"])
                 elif message["type"] == "sendmessage":
                     if "text" in message:
                         ClientRegistry.getSharedInstance().broadcastChatMessage(
@@ -509,6 +512,22 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
             if self.dsp is None and self.sdr is not None:
                 self.dsp = DspManager(self, self.sdr)
         return self.dsp
+
+    def _handle_ptt(self, on: bool):
+        """Handle PTT via rigctl (accessed through DspManager.rigControl)."""
+        try:
+            dsp = self.getDsp()
+            if dsp is None:
+                logger.warning("[connection] PTT: no DspManager")
+                return
+            rig = getattr(dsp, "rigControl", None)
+            if rig is None:
+                logger.warning("[connection] PTT: no RigControl on DspManager")
+                return
+            result = rig.rigTX(on)
+            logger.info("[connection] PTT → %s (result=%s)", "ON" if on else "OFF", result)
+        except Exception:
+            logger.exception("[connection] PTT error")
 
     def _handle_webrtc_offer(self, sdp):
         """Process a WebRTC offer from the browser, return answer via WS."""
