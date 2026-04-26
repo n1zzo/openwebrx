@@ -1,0 +1,56 @@
+/* ops_strip — integrates with OWRX+ native .openwebrx-button style */
+
+#ops-strip {
+  display: flex;
+  flex-direction: row;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  margin-top: 4px;
+}
+
+.ops-strip-btn {
+  /* Exact values from getComputedStyle on native .openwebrx-button */
+  background: linear-gradient(rgb(55, 55, 55), rgb(79, 79, 79));
+  color: rgb(255, 255, 255);
+  padding: 4.2px 10px;
+  border-radius: 25px;
+  min-width: 120px;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+  display: inline-block;
+  transition: outline 0.1s ease, filter 0.1s ease, opacity 0.1s ease;
+}
+
+/* Hover — matches .openwebrx-button:hover */
+.ops-strip-btn:hover {
+  background: rgb(71, 71, 71);
+  color: rgb(255, 255, 80);
+}
+
+/* Active / pressed — matches .openwebrx-button:active */
+.ops-strip-btn:active,
+.ops-strip-btn.ops-pressed {
+  background: rgb(119, 119, 119);
+  color: rgb(255, 255, 80);
+  outline: 2px solid rgba(220, 60, 60, 0.85);
+}
+
+/* AUDIO: REALTIME — green glow */
+.ops-strip-btn.ops-realtime {
+  outline: 2px solid rgba(80, 210, 120, 0.75);
+}
+
+/* Disabled — matches .openwebrx-button.disabled */
+.ops-strip-btn.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* I/Q waterfall overlay canvas — styled inline by JS.
+   Only image-rendering is set here as it has no inline equivalent. */
+#iq-waterfall-overlay {
+  image-rendering: pixelated;
+}
