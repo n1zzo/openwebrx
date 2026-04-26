@@ -326,6 +326,9 @@ class RigControl():
         self._pendingFreq   = None
         self._freqTimer     = None
         self._freqLock      = threading.Lock()
+        self._smeter_callback = None
+        self._smeter_poll_running = False
+        self._smeter_poll_thread = None
         super().__init__()
         # Start RigControl if enabled (before wiring properties, so that
         # rigStart's clearing of fCenter/fOffset doesn't overwrite values
@@ -403,6 +406,34 @@ class RigControl():
                 self._lastFreqTime = time.monotonic()
                 self.rigCommand("F {0}".format(freq))
 
+    # ---- S-meter polling (for REALTIME mode) ----
+
+    def startSmeterPolling(self, callback, interval=0.2):
+        """Start periodic S-meter polling. callback(float_db) called with each reading."""
+        self.stopSmeterPolling()
+        self._smeter_callback = callback
+        self._smeter_poll_running = True
+        self._smeter_poll_thread = threading.Thread(
+            target=self._smeterPollLoop, args=(interval,),
+            name="RigSmeterPoll", daemon=True)
+        self._smeter_poll_thread.start()
+        logger.info("S-meter polling started (interval=%.2fs)", interval)
+
+    def stopSmeterPolling(self):
+        """Stop S-meter polling."""
+        self._smeter_poll_running = False
+        self._smeter_callback = None
+        if self._smeter_poll_thread is not None:
+            self._smeter_poll_thread.join(timeout=1.0)
+            self._smeter_poll_thread = None
+
+    def _smeterPollLoop(self, interval):
+        """Thread: send 'l STRENGTH' at regular intervals."""
+        while self._smeter_poll_running:
+            self.rigCommand("l STRENGTH")
+            time.sleep(interval)
+        logger.info("S-meter polling stopped")
+
     # Set rig's modulation
     def rigModulation(self, mod: str) -> bool:
         if mod in self.MODES:
@@ -453,6 +484,8 @@ class RigControl():
                 self._freqTimer.cancel()
                 self._freqTimer = None
             self._pendingFreq = None
+        # Stop S-meter polling before terminating process
+        self.stopSmeterPolling()
         # Do not stop twice
         if self.rigctl is None:
             return
@@ -498,6 +531,21 @@ class RigControl():
                 for pipe in readable:
                     rsp = pipe.read().strip()
                     logger.debug("STD{0}: {1}".format("ERR" if pipe==self.rigctl.stderr else "OUT", rsp))
+                    # Parse S-meter responses from stdout.
+                    # In interactive mode rigctl echoes "l STRENGTH <val>"
+                    # (not a bare number), so we match that pattern.
+                    if pipe == self.rigctl.stdout and self._smeter_callback:
+                        cb = self._smeter_callback
+                        for line in rsp.split(chr(10)):
+                            line = line.strip()
+                            if line.startswith('l STRENGTH'):
+                                parts = line.split()
+                                if len(parts) >= 3:
+                                    try:
+                                        val = float(parts[-1])
+                                        cb(val)
+                                    except ValueError:
+                                        pass
             except Exception as e:
                 logger.debug("Failed receiving from RigControl: {1}.".format(str(e)))
 

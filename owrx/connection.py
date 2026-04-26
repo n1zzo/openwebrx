@@ -471,6 +471,15 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         self.write_sdr_error("No SDR Devices available")
 
     def close(self, error: bool = False):
+        # Stop radio S-meter polling
+        try:
+            dsp = self.getDsp()
+            if dsp is not None:
+                rig = getattr(dsp, "rigControl", None)
+                if rig is not None:
+                    rig.stopSmeterPolling()
+        except Exception:
+            pass
         # Cleanup WebRTC session on disconnect
         if self._webrtc_session is not None:
             try:
@@ -604,7 +613,21 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
                 capture.subscribe(id(self), self.write_hd_audio)
                 logger.info("[connection] ADPCM fallback: subscribed to HostAudioCapture")
 
+            # Start radio S-meter polling
+            dsp = self.getDsp()
+            if dsp is not None:
+                rig = getattr(dsp, "rigControl", None)
+                if rig is not None:
+                    rig.startSmeterPolling(self._write_radio_smeter)
+
         elif mode == "monitor":
+            # Stop radio S-meter polling
+            dsp = self.getDsp()
+            if dsp is not None:
+                rig = getattr(dsp, "rigControl", None)
+                if rig is not None:
+                    rig.stopSmeterPolling()
+
             # Close WebRTC session
             if self._webrtc_session is not None:
                 try:
@@ -637,12 +660,21 @@ class OpenWebRxReceiverClient(OpenWebRxClient, SdrSourceEventClient):
         self.send(bytes([0x04]) + data)
 
     def write_s_meter_level(self, level):
+        if self._audio_mode == "realtime":
+            return  # radio S-meter takes over in REALTIME mode
         # may contain more than one sample, so only take the last 4 bytes = 1 float
         level, = struct.unpack('f', level[-4:])
         try:
             self.send({"type": "smeter", "value": level})
         except ValueError:
             logger.warning("unable to send smeter value: %s", str(level))
+
+    def _write_radio_smeter(self, db_value):
+        """Send radio S-meter reading as raw dB (Hamlib scale: S9 = 0 dB)."""
+        try:
+            self.send({"type": "radio_smeter", "db": db_value})
+        except Exception:
+            pass
 
     def write_cpu_usage(self, usage):
         self.mp_send({"type": "cpuusage", "value": usage})
